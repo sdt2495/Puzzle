@@ -2402,7 +2402,8 @@ MonoBehaviour:
   swapSpeed: 40
   fallSpeed: 20
   clearDuration: 0.4
-  orbScale: 1
+  orbScale: 0.67
+  settleTimeout: 2
   debugLog: 1
 --- !u!1 &1640252364
 GameObject:

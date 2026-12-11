@@ -1,3 +1,4 @@
+
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -17,9 +18,10 @@ using UnityEngine.InputSystem;
 /// ・GameManagerへ色ごとの消去数とコンボ数を通知
 ///
 /// 修正点：
-/// ・初期化をAwakeに移動し、GameManagerから先にInitializeBoardが呼ばれても動くように変更
-/// ・新旧Input Systemどちらの設定でも動くように変更（Both推奨）
-/// ・デバッグログ、timeScaleの警告を追加
+//// ・初期化をAwakeに移動
+/// ・新旧Input Systemに対応
+/// ・移動待ちのタイムアウト対策を追加
+/// ・移動完了判定に誤差許容を追加
 /// </summary>
 public class PuzzleBoard : MonoBehaviour
 {
@@ -36,12 +38,12 @@ public class PuzzleBoard : MonoBehaviour
     [Header("ドロップの色")]
     public Color[] orbColors =
     {
-        new Color(0.95f, 0.30f, 0.30f), // 0：火
-        new Color(0.30f, 0.55f, 1.00f), // 1：水
-        new Color(0.35f, 0.85f, 0.40f), // 2：木
-        new Color(1.00f, 0.85f, 0.30f), // 3：光
-        new Color(0.70f, 0.40f, 0.95f), // 4：闇
-        new Color(1.00f, 0.50f, 0.75f)  // 5：回復
+        new Color(0.95f, 0.30f, 0.30f),
+        new Color(0.30f, 0.55f, 1.00f),
+        new Color(0.35f, 0.85f, 0.40f),
+        new Color(1.00f, 0.85f, 0.30f),
+        new Color(0.70f, 0.40f, 0.95f),
+        new Color(1.00f, 0.50f, 0.75f)
     };
 
     [Header("ドロップ画像")]
@@ -61,6 +63,11 @@ public class PuzzleBoard : MonoBehaviour
 
     [Range(0.5f, 1f)]
     public float orbScale = 0.95f;
+
+    [Header("移動停止対策")]
+    [Tooltip("ドロップの移動完了を待つ最大時間")]
+    [Min(0.1f)]
+    public float settleTimeout = 2f;
 
     [Header("デバッグ")]
     public bool debugLog = false;
@@ -136,11 +143,15 @@ public class PuzzleBoard : MonoBehaviour
     private const int OrbTextureSize = 128;
     private const int RandomTypeAttempts = 100;
     private const int MinimumMatchCount = 3;
+
     private const float ComboDisplayDuration = 1.5f;
     private const float CameraZOffset = -10f;
     private const float PointerZDistance = 10f;
     private const float SelectedScaleMultiplier = 1.15f;
     private const float SelectedAlpha = 0.85f;
+
+    // 移動完了とみなす距離の誤差
+    private const float SettleTolerance = 0.001f;
 
     private static readonly Vector2Int[] Directions =
     {
@@ -266,7 +277,6 @@ public class PuzzleBoard : MonoBehaviour
 
         if (oldBackground != null)
         {
-            // 同フレームで再生成しても重複しないよう、即座に親から外す
             oldBackground.SetParent(null);
             Destroy(oldBackground.gameObject);
         }
@@ -313,7 +323,6 @@ public class PuzzleBoard : MonoBehaviour
 
     /// <summary>
     /// カメラサイズと初期位置を調整する。
-    /// 毎フレーム呼ばないため、GameManagerのカメラ移動を妨げない。
     /// </summary>
     private void UpdateCameraSize()
     {
@@ -813,6 +822,7 @@ public class PuzzleBoard : MonoBehaviour
         if (heldOrb == null)
         {
             state = State.Idle;
+            moveStarted = false;
             return;
         }
 
@@ -838,6 +848,7 @@ public class PuzzleBoard : MonoBehaviour
 
         if (moveStarted)
         {
+            state = State.Resolving;
             StartCoroutine(Resolve());
         }
         else
@@ -882,6 +893,9 @@ public class PuzzleBoard : MonoBehaviour
         }
     }
 
+    /// <summary>
+    /// すべてのドロップが目標位置に到達したか確認する。
+    /// </summary>
     private bool AllSettled()
     {
         if (grid == null)
@@ -895,16 +909,78 @@ public class PuzzleBoard : MonoBehaviour
             {
                 Orb orb = grid[x, y];
 
-                if (orb != null &&
-                    orb.tr != null &&
-                    orb.tr.position != orb.target)
+                if (orb != null && orb.tr != null)
                 {
-                    return false;
+                    float distance =
+                        Vector3.Distance(orb.tr.position, orb.target);
+
+                    if (distance > SettleTolerance)
+                    {
+                        return false;
+                    }
                 }
             }
         }
 
         return true;
+    }
+
+    /// <summary>
+    /// 移動完了を待つ。
+    /// 一定時間経過しても完了しない場合は目標位置へ補正する。
+    /// </summary>
+    private IEnumerator WaitForAllSettled()
+    {
+        float elapsed = 0f;
+        float timeout = Mathf.Max(0.1f, settleTimeout);
+
+        while (!AllSettled())
+        {
+            elapsed += Time.unscaledDeltaTime;
+
+            if (elapsed >= timeout)
+            {
+                if (debugLog)
+                {
+                    Debug.LogWarning(
+                        "PuzzleBoard：移動待ちがタイムアウトしたため、位置を補正します。",
+                        this
+                    );
+                }
+
+                SnapAllOrbsToTargets();
+                yield break;
+            }
+
+            yield return null;
+        }
+
+        // 誤差範囲内のわずかなズレも最後に補正する
+        SnapAllOrbsToTargets();
+    }
+
+    /// <summary>
+    /// 盤面上のドロップをそれぞれの目標位置に合わせる。
+    /// </summary>
+    private void SnapAllOrbsToTargets()
+    {
+        if (grid == null)
+        {
+            return;
+        }
+
+        for (int x = 0; x < columns; x++)
+        {
+            for (int y = 0; y < rows; y++)
+            {
+                Orb orb = grid[x, y];
+
+                if (orb != null && orb.tr != null)
+                {
+                    orb.tr.position = orb.target;
+                }
+            }
+        }
     }
 
     // ============================================================
@@ -917,7 +993,8 @@ public class PuzzleBoard : MonoBehaviour
         comboCount = 0;
         lastMatchCounts.Clear();
 
-        yield return new WaitUntil(AllSettled);
+        // 移動完了を待つ
+        yield return StartCoroutine(WaitForAllSettled());
 
         while (true)
         {
@@ -938,7 +1015,8 @@ public class PuzzleBoard : MonoBehaviour
 
             ApplyGravityAndRefill();
 
-            yield return new WaitUntil(AllSettled);
+            // 落下・補充後の移動完了を待つ
+            yield return StartCoroutine(WaitForAllSettled());
         }
 
         if (comboCount > 0)
@@ -952,7 +1030,16 @@ public class PuzzleBoard : MonoBehaviour
             );
         }
 
+        // 次の操作を受け付ける
+        heldOrb = null;
+        moveStarted = false;
+        moveTimer = 0f;
         state = State.Idle;
+
+        if (debugLog)
+        {
+            Debug.Log("PuzzleBoard：盤面の処理が完了しました。操作可能です。", this);
+        }
     }
 
     /// <summary>
@@ -1333,6 +1420,7 @@ public class PuzzleBoard : MonoBehaviour
 
         heldOrb = null;
         moveStarted = false;
+        moveTimer = 0f;
 
         if (state == State.Dragging)
         {
